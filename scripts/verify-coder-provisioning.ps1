@@ -28,7 +28,7 @@ function Assert-Eq($e, $a, $m) { if ([string]$e -ceq [string]$a) { _pass $m } el
 function Assert-Null($a, $m) { if ($null -eq $a) { _pass $m } else { _fail "$m (expected null, got '$a')" } }
 function Assert-True($c, $m) { if ($c) { _pass $m } else { _fail "$m (expected True)" } }
 
-$sid = 'S-1-5-21-__MACHINE__-1009'
+$sid = 'S-1-5-21-1111111111-2222222222-3333333333-1009'
 $export = @(
     '[Privilege Rights]',
     'SeBatchLogonRight = *S-1-5-32-544,*S-1-5-32-551,*S-1-5-32-559,*S-1-5-32-568',
