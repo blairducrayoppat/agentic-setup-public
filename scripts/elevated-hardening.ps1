@@ -7,11 +7,20 @@ if (-not $isAdmin) { Write-Host "This needs Administrator. Use the 'Harden (Admi
 
 # 1. Block outbound network for the model server. It never needs the internet
 #    (model downloads happen via a separate tool); defense in depth.
-if (-not (Get-NetFirewallRule -DisplayName 'Block OVMS outbound' -ErrorAction SilentlyContinue)) {
-    New-NetFirewallRule -DisplayName 'Block OVMS outbound' -Direction Outbound `
-        -Program 'C:\ovms\ovms.exe' -Action Block -Profile Any | Out-Null
-    Write-Host "Firewall: outbound traffic from ovms.exe is now blocked." -ForegroundColor Green
-} else { Write-Host "Firewall rule already exists." }
+#    One rule per installed server: start-llm.ps1 runs coder-30b on C:\ovms-2026.5.1 and the other
+#    models on C:\ovms (BlarAI #1610), and a rule names one program path, so each needs its own.
+$ovmsRules = [ordered]@{
+    'Block OVMS outbound'          = 'C:\ovms\ovms.exe'
+    'Block OVMS 2026.5.1 outbound' = 'C:\ovms-2026.5.1\ovms.exe'
+}
+foreach ($ruleName in $ovmsRules.Keys) {
+    $exe = $ovmsRules[$ruleName]
+    if (-not (Get-NetFirewallRule -DisplayName $ruleName -ErrorAction SilentlyContinue)) {
+        New-NetFirewallRule -DisplayName $ruleName -Direction Outbound `
+            -Program $exe -Action Block -Profile Any | Out-Null
+        Write-Host "Firewall: outbound traffic from $exe is now blocked." -ForegroundColor Green
+    } else { Write-Host "Firewall rule '$ruleName' already exists." }
+}
 
 # NOTE (2026-06-18): we DELIBERATELY do NOT add system-wide outbound blocks for
 # curl.exe / certutil.exe / bitsadmin.exe. A per-exe Block (Profile Any) hits EVERY
@@ -33,5 +42,6 @@ Write-Host "Windows Update active hours set to 13:00-07:00 (no auto-restarts in 
 Write-Host ""
 Write-Host "REVERT any time (as admin):" -ForegroundColor Cyan
 Write-Host "  Remove-NetFirewallRule -DisplayName 'Block OVMS outbound'"
+Write-Host "  Remove-NetFirewallRule -DisplayName 'Block OVMS 2026.5.1 outbound'"
 Write-Host "  (Active hours: Settings > Windows Update > Advanced options > Active hours)"
 Read-Host 'Done. Press Enter to close'

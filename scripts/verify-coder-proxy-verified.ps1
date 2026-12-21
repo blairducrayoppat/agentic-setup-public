@@ -129,8 +129,12 @@ Section 'The script does not claim more than it checked'
 # the proxy may bind in a CHILD of the launched process, and the Store-Python App Execution
 # Alias re-execs into a different pid, so comparing pids rejects a WORKING proxy (both measured).
 # The property actually wanted is that the endpoint serves this model, so probe it.
-Assert-Match $shippedBlock 'Invoke-WebRequest "http://127\.0\.0\.1:\$ProxyPort/v3/models"' `
+# #1610: the probe runs under Invoke-BoundedHttp's HARD wall-clock bound (a listener that sends
+# headers and then stalls cannot hold it), not Invoke-WebRequest, whose -TimeoutSec bounds only the connect.
+Assert-Match $shippedBlock 'Invoke-BoundedHttp -Url "http://127\.0\.0\.1:\$ProxyPort/v3/models"' `
     'the endpoint is PROBED for the model, not merely observed to be bound'
+Assert-Match $shippedBlock '-TimeoutSec \$probeSec' `
+    'the probe is bounded by a wall-clock limit on the whole answer'
 Assert-Match $shippedBlock '\$proxyServed -contains \$name' `
     'the probe requires the model the coding agent is about to ask for'
 Assert-False ($shippedBlock -match 'OwningProcess') `
@@ -140,7 +144,7 @@ Assert-False ($shippedBlock -match '-PassThru') `
 
 # The proxy survives model swaps, so "already listening" is the NORMAL path on every swap after
 # the first. A check that only runs on the branch we just started guards the rare case.
-$probeIdx = $shippedBlock.IndexOf('Invoke-WebRequest "http://127.0.0.1:$ProxyPort/v3/models"')
+$probeIdx = $shippedBlock.IndexOf('Invoke-BoundedHttp -Url "http://127.0.0.1:$ProxyPort/v3/models"')
 $elseIdx  = $shippedBlock.IndexOf('if (-not $proxyUp) {')
 Assert-True (($probeIdx -gt $elseIdx) -and ($elseIdx -ge 0)) `
     'the probe sits AFTER the start branch, so a pre-existing listener is verified too, not trusted'
@@ -208,6 +212,7 @@ function Invoke-ProxyBlockInProcess([string]$Block, [string]$Fixture, [int]$Port
         "`$LogDir = '" + (Join-Path $Fixture 'logs') + "'"
         "`$Ovms   = '" + (Join-Path $Fixture 'ovms\ovms.exe') + "'"
         "`$name   = 'fixture-model'"   # the model id the probe demands the endpoint serve
+        ". '" + (Join-Path $PSScriptRoot 'start-llm-lib.ps1') + "'"   # #1610: the probe's Invoke-BoundedHttp
         $PathExpr
         'try {'
         $code

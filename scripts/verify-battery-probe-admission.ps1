@@ -65,8 +65,8 @@ if ($probeCalls.Count -eq 1) {
 $src = Get-Content $launcher -Raw
 Check "S4 fast path intact (Projected -ge LEAN_GATE_GIB present)" `
     ($src -match '\$h\.Projected\s+-ge\s+\$LEAN_GATE_GIB')
-Check "S4b PROBE_FLOOR_GIB constant defined (15.0 sanity floor)" `
-    ($src -match '\$PROBE_FLOOR_GIB\s*=\s*15')
+Check "S4b PROBE_FLOOR_GIB constant defined (the coder admission floor, 19, #1610; was 15.0)" `
+    ($src -match '\$PROBE_FLOOR_GIB\s*=\s*19(\.0)?\s')
 
 # S5 -- the probe is unreachable under -Now.
 $callSites = $ast.FindAll({ param($n) $n -is $CommandAst -and

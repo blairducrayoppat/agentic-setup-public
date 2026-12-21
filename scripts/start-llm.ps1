@@ -4,7 +4,7 @@
 # can prompt you to save). Nothing is ever closed without your y/n.
 #
 # Usage (or just double-click the .cmd launchers on the Desktop):
-#   .\start-llm.ps1 -Model coder-30b     # deep coding  (needs ~19 GB free)
+#   .\start-llm.ps1 -Model coder-30b     # deep coding  (admits at 19 GB free; measured ~20 GiB over idle)
 #   .\start-llm.ps1 -Model qwen3-14b     # everyday     (needs ~13 GB free)
 #   .\start-llm.ps1 -Model vision        # screenshots  (needs ~10 GB free)
 #   -Force skips all prompts (for automation).
@@ -17,7 +17,35 @@ param(
     [switch]$GuidedGen
 )
 $ErrorActionPreference = 'Stop'
-$Ovms     = 'C:\ovms\ovms.exe'
+# The time budget counts from HERE (start-llm-lib.ps1, $StartLlmBudgetSec): BlarAI's 480 s clock
+# starts when it spawns this process, so ours must too.
+$ScriptStart = Get-Date
+
+# ---- MODEL SERVER FOLDERS: the ONE place each server folder is named (BlarAI Vikunja #1610) ----
+# coder-30b runs on OVMS 2026.5.1 with NO MoE offload and --cache_size 4: the only configuration
+# measured to serve repeatedly on this machine (coderfix-report, 2026-12-11: 11/11 twice from cold,
+# 40/40 endurance up to 37k-token prompts). Its compiled-kernel cache gets its own folder named
+# after this one (B:/blarai/ovms-model-cache-2026.5.1), so the 2026.3.1 blobs stay untouched.
+#
+# ROLLBACK: there is NO working one-line rollback for the coder. Rolling it back means the coder is
+# DOWN until the 2026.5.1 problem is fixed; the assistant (qwen3-14b, vision) is unaffected either way.
+# Every rollback tried, and what the 2026-12-11 evidence says it gives (coderfix-report.md):
+#   * git revert of #1610 -> C:\ovms, MoE offload 30, cache 4: the wedge itself -- answers request 1,
+#     never answers request 2 (300 s, 0 bytes; codercheck, coderfix O3/O4). Not a coder.
+#   * $CoderOvmsDir = 'C:\ovms', no offload, cache 4: both runs stopped under the low-memory rule
+#     (1.05 GB Available in request 1, O1b; 1.49 GB in request 8 after 7 answers, O1c). Ran out of
+#     memory in tests: not a coder on this machine.
+#   * $CoderOvmsDir = 'C:\ovms' with cache_size 1 (Get-OvmsServeSettings): 11/11 twice (O2/O2r), but
+#     empty answers past about 21,000 tokens -- the pool holds 21,845 against the 65,536 + 8,192
+#     window the clients declare -- and it breaks the rule that cache_size and the window change
+#     together in all four files. A degraded coder at best, and only with those files changed too.
+$CoderOvmsDir   = 'C:\ovms-2026.5.1'
+# qwen3-14b and vision: unchanged, still OVMS 2026.3.1.
+$DefaultOvmsDir = 'C:\ovms'
+
+. (Join-Path $PSScriptRoot 'start-llm-lib.ps1')
+$deadline = $ScriptStart.AddSeconds($StartLlmBudgetSec)
+function Get-SecondsLeft { [math]::Max(0.0, ($deadline - (Get-Date)).TotalSeconds) }
 $Setup    = 'C:\Users\mrbla\agentic-setup'
 $StateDir = Join-Path $Setup 'state'
 $LogDir   = Join-Path $StateDir 'logs'
@@ -28,7 +56,10 @@ $LogDir   = Join-Path $StateDir 'logs'
 # to #747 (correct mechanism + forward-slash/escaped path, tested against a live OVMS start first).
 $StoppedVms = Join-Path $StateDir 'stopped-vms.txt'
 New-Item -ItemType Directory -Force $StateDir, $LogDir | Out-Null
-if (-not (Test-Path $Ovms)) { throw "OVMS not found at $Ovms - run 02-install-ovms-and-models.ps1 first." }
+# Server folder, KV pool size, offload and the answer guard for THIS model (start-llm-lib.ps1).
+$Serve = Get-OvmsServeSettings -Model $Model -CoderOvmsDir $CoderOvmsDir -DefaultOvmsDir $DefaultOvmsDir
+$Ovms  = Join-Path $Serve.OvmsDir 'ovms.exe'
+if (-not (Test-Path $Ovms)) { throw "OVMS not found at $Ovms - run 02-install-ovms-and-models.ps1 first (it installs C:\ovms only; the coder's server folder is `$CoderOvmsDir at the top of this script)." }
 
 # One-time migrations: legacy %TEMP% flag (Storage Sense purges %TEMP%) + stray root logs
 $LegacyFlag = Join-Path $env:TEMP 'agentic-blarai-vm-stopped.flag'
@@ -77,23 +108,23 @@ switch ($Model) {
         # ENV var, not a CLI flag, so the inherited OVMS process below picks it up.
         # Added 2026-06-29 (BlarAI OpenVINO 2026.2 upgrade, §5 candidate A4). Measure the TTFT delta.
         $env:MOE_USE_MICRO_GEMM_PREFILL = '0'
-        # KV pool + MoE expert offloading, MEASURED 2026-08-31 (#1477/#1484), coder ONLY.
-        # 4 GB of pool = 87,381 tokens, which is what makes the 65,536+8,192 window in
-        # opencode.json/model-profiles.json/openclaw.json5 hold WITHOUT the server evicting.
-        # Offloading is what lets a 4 GB pool fit at all: weights 15.19 GiB + 4 GiB pool =
-        # 19.19 GiB against a MEASURED 17.98 GiB budget, and offloading experts brings the
-        # live figure to 15.7 GiB -- measured twice, 15.64 and 15.73, agreeing to 0.6%.
-        # cache_size 2 without offload measured 18.04 and 18.18 GiB: OVER the budget, twice.
-        # THROUGHPUT IS NOT THE REASON and must not be claimed as one. The same offload
-        # config measured 16.55 tok/s and 11.82 tok/s an hour apart; between-pass variance
-        # (40%) exceeds the between-config difference (12%), so no speed claim survives.
-        # MEMORY and WINDOW are the reasons, and both replicate.
-        # Only this model: qwen3-14b is dense, not MoE, so OFFLOAD_RATIO means nothing there.
-        $cacheSizeGB  = '4'
-        $offloadRatio = '30'
-        # Lockstep with BlarAI's [fleet_dispatch].swap_min_free_gb — see that key's comment for
-        # the full provenance. 19 is an LA DIRECTIVE (#1313, 2026-08-07), NOT a measurement: it
-        # sits 0.85 GiB BELOW #777's measured-good 19.85 GiB ambient. The prior 20 was measured.
+        # KV pool 4 GB (87,381 tokens, which holds the 65,536+8,192 window declared in
+        # opencode.json/model-profiles.json/openclaw.json5) and NO MoE expert offload; server
+        # folder, pool size and offload come from Get-OvmsServeSettings (start-llm-lib.ps1).
+        # Offload (OFFLOAD_RATIO 30, 2026-08-31, #1477/#1484) was removed under BlarAI #1610: on
+        # 2026.3.1 it answered one request then hung, on 2026.5.1 it crashes with "out of GPU
+        # resources" (coderfix-report 2026-12-11). Its purpose was MEMORY, not speed: it returned
+        # ~4.2-4.4 GiB and kept free RAM at 3.6-4.0 GiB where no-offload fell to 0.72 GiB
+        # (BlarAI docs/performance/coder_offload_ab_restored_ceiling_2026-09-01.json). Without it,
+        # 2026-12-11 measured ~26 GB in use after load and ~29 GB during requests on a 31.3 GB box.
+        # MEASURED NEED (2026-12-11, this configuration, BlarAI-worktrees _ov2026.5-run
+        # coderfix-report.md E2 and coderbuild-report.md live run): loading and serving the coder
+        # takes about 20 GiB over idle (19.6-20.1 GiB increment), 29 GB in use at the peak on this
+        # 31.3 GB machine, lowest Available 1.9 GB. The floor stays 19 (LA directive #1313,
+        # 2026-08-07, kept by the LA on 2026-12-11; BlarAI ADR-052 Part B, DEC-25; 21.5 was proposed
+        # and declined): a start admitted between 19 and about 20 GiB free leaves the machine short,
+        # the accepted risk. Kept in step with BlarAI's [fleet_dispatch].swap_min_free_gb
+        # (services/assistant_orchestrator/config/default.toml): change one, change the other.
         $needGB = 19
     }
     'qwen3-14b' {
@@ -107,10 +138,9 @@ switch ($Model) {
         # can interact badly upstream), so validate with test-guided-gen.ps1 BEFORE relying
         # on it overnight, then pass -GuidedGen. Back out = just drop the switch.
         if ($GuidedGen) { $extra += @('--enable_tool_guided_generation', 'true') }
-        # Unchanged and deliberately so: a dense model with no experts to offload, and its
-        # window is not what #1477 measured. Do not carry the coder's numbers across.
-        $cacheSizeGB  = '2'
-        $offloadRatio = $null
+        # Pool 2 GB, no offload, server $DefaultOvmsDir (Get-OvmsServeSettings): a dense model with
+        # no experts to offload, and its window is not what #1477 measured. Do not carry the
+        # coder's numbers across.
         $needGB = 13
     }
     'vision' {
@@ -118,8 +148,7 @@ switch ($Model) {
         $name  = 'qwen3-vl-8b'
         $label = 'Qwen3-VL-8B (screenshots)'
         $extra = @()
-        $cacheSizeGB  = '2'
-        $offloadRatio = $null
+        # Pool 2 GB, no offload, server $DefaultOvmsDir (Get-OvmsServeSettings).
         $needGB = 10   # 6GB weights + KV cache headroom
     }
 }
@@ -140,8 +169,8 @@ $reclaimFromOvms = 0
 if (Get-Process ovms -ErrorAction SilentlyContinue) {
     $cur = $null
     try {
-        $r = Invoke-WebRequest 'http://127.0.0.1:8000/v3/models' -TimeoutSec 3 -UseBasicParsing
-        $cur = (($r.Content | ConvertFrom-Json).data | Select-Object -First 1).id
+        $rBody = Invoke-BoundedHttp -Url 'http://127.0.0.1:8000/v3/models' -TimeoutSec ([math]::Min(3, (Get-SecondsLeft)))
+        $cur = (($rBody | ConvertFrom-Json).data | Select-Object -First 1).id
     } catch {}
     $reclaimFromOvms = if ($cur -and $residentGB.ContainsKey($cur)) { $residentGB[$cur] } else { 6 }
 }
@@ -238,6 +267,24 @@ if (-not $Force) {
     }
 }
 
+# Interactive runs: the memory assistant above waits on a person, not the machine, so the budget
+# restarts here. Automated runs (-Force, every BlarAI and watchdog start) never restart it.
+if (-not $Force) { $deadline = (Get-Date).AddSeconds($StartLlmBudgetSec) }
+if ((Get-SecondsLeft) -lt $StartLlmMinLaunchSec) {
+    Write-Host "FATAL: only $([int](Get-SecondsLeft)) s of start-llm's $StartLlmBudgetSec s budget remain before launch (needs $StartLlmMinLaunchSec). Nothing was stopped or started." -ForegroundColor Red
+    exit 1
+}
+
+# Egress precondition (#1610, every model): the server about to be launched must be blocked from
+# sending anything off this machine by its own outbound firewall rule. No rule, or rules that cannot
+# be read: refuse BEFORE the running model is stopped, so a refused start changes nothing.
+$fw = Test-OvmsOutboundBlocked -Exe $Ovms
+if (-not $fw.Blocked) {
+    Write-Host "FATAL: refusing to start $Ovms - $($fw.Detail)" -ForegroundColor Red
+    exit 1
+}
+Write-Host "Firewall: $($fw.Detail)."
+
 # ---------------- Stop old model, start the new one ----------------
 Remove-Item "$StateDir\server-should-run.txt" -ErrorAction SilentlyContinue   # watchdog stands down during the swap
 Get-Process ovms -ErrorAction SilentlyContinue | Stop-Process -Force
@@ -247,9 +294,10 @@ Start-Sleep -Seconds 2
 #   --model_path <dir>    local OpenVINO IR model (--source_model is HF-pull mode ONLY)
 #   --model_name          served name (= model id in opencode.json / openclaw.json)
 #   --rest_bind_address 127.0.0.1  REQUIRED - OVMS defaults to 0.0.0.0 (all interfaces)!
-#   --cache_size 4        KV-cache POOL size in GB (runtime attention cache) -- NOT the compile cache.
-#                         PAIRED WITH --plugin_config OFFLOAD_RATIO ABOVE AND WITH THE CONTEXT
-#                         WINDOW IN THREE OTHER FILES. Change one, change all four, and re-measure.
+#   --cache_size <GB>     KV-cache POOL size in GB (runtime attention cache) -- NOT the compile cache.
+#                         Per model, from Get-OvmsServeSettings (start-llm-lib.ps1): coder-30b 4,
+#                         qwen3-14b and vision 2. The coder's is PAIRED WITH THE CONTEXT WINDOW IN
+#                         THREE OTHER FILES. Change one, change all four, and re-measure.
 #
 #                         THE POOL IS A TOKEN CEILING, not a speed knob. KV bytes/token at u8 for
 #                         Qwen3-Coder-30B-A3B (48 layers, 4 KV heads, head_dim 128) = 2*48*4*128 =
@@ -257,27 +305,33 @@ Start-Sleep -Seconds 2
 #                             cache_size 1 -> 21,845 tokens
 #                             cache_size 2 -> 43,690 tokens
 #                             cache_size 3 -> 65,536 tokens
-#                             cache_size 4 -> 87,381 tokens   <- HERE
+#                             cache_size 4 -> 87,381 tokens   <- coder-30b
 #                         The declared window (opencode.json / model-profiles.json /
 #                         openclaw.json5) is 65,536 + 8,192 = 73,728 -- 84% of the pool -- so the
 #                         CLIENT compacts before the SERVER can evict. Never let the declared
-#                         window exceed the pool: OVMS does not refuse an over-large request, it
-#                         DIES, process gone and error log empty.
+#                         window exceed the pool: on 2026.3.1 an over-large request killed the
+#                         process with an empty error log; on 2026.5.1 at cache_size 1 a full pool
+#                         (about 19k tokens) returned truncated, then EMPTY, answers with HTTP 200
+#                         (coderfix-report 2026-12-11, E1). Neither refuses the request.
 #
-#                         WHY 4 FITS AT ALL, AND ONLY WITH OFFLOADING. Weights 15.19 GiB + a 4 GiB
-#                         pool = 19.19 GiB against a MEASURED 17.98 GiB shared-GPU budget (dxdiag
-#                         Display Memory -- NOT the 25.17 GiB the driver advertises, and NOT the
-#                         15.66 GiB a 50%-of-RAM rule predicts; that figure was inferred from a web
-#                         article, published as a root cause, and retracted the same day).
-#                         Offloading experts brings the live figure to 15.7 GiB: measured twice,
-#                         15.64 and 15.73, agreeing to 0.6%. Without offloading cache_size 2
-#                         measured 18.04 and 18.18 GiB -- OVER the budget, also twice.
+#                         NO MoE OFFLOAD (BlarAI #1610). OFFLOAD_RATIO 30 was added 2026-08-31
+#                         (#1477/#1484) for MEMORY: weights 15.19 GiB + a 4 GiB pool did not fit
+#                         the 17.98 GiB shared-GPU budget measured then. That budget was a wrong
+#                         registry value (SystemPartitionCommitLimitPercentage 57, restored to 87
+#                         on 2026-09-01); at the restored 25.175 GiB ceiling no-offload peaks at
+#                         19.7-19.8 GiB and fits (BlarAI docs/performance/
+#                         coder_offload_ab_restored_ceiling_2026-09-01.json). What offload still
+#                         bought was free SYSTEM RAM: 3.65-3.98 GiB lowest free with it, 0.72 GiB
+#                         without, at a cost of 284-342 s first-turn TTFT against 44-46 s.
+#                         It was removed because it no longer serves: 2026.3.1 with offload
+#                         answers one request and then never again; 2026.5.1 with offload crashes
+#                         with "out of GPU resources" (coderfix-report 2026-12-11). Measured
+#                         without it on 2026.5.1: ~26 GB in use after load, ~29 GB during
+#                         requests, lowest Available 2.16 GB in a 40-request endurance run on a
+#                         31.3 GB box with a 9 GB baseline.
 #
-#                         THROUGHPUT IS NOT WHY, AND MUST NOT BE CLAIMED AS WHY. The identical
-#                         offload config measured 16.55 tok/s (4 runs) and 11.82 tok/s (8 runs) an
-#                         hour apart on an idle box. Between-pass variance for ONE config is ~40%;
-#                         the gap between configs is ~12%. No speed claim survives that, in either
-#                         direction. MEMORY and the WINDOW are the reasons, and both replicate.
+#                         THROUGHPUT IS NOT A REASON EITHER WAY. Between-pass variance for ONE
+#                         config has measured ~40%; no speed claim between configs survives that.
 #
 #                         DO NOT QUOTE A SHORT PROBE AS CODER THROUGHPUT. Every historical figure
 #                         (38.58 in June, "36-39", the "13x cliff") came from 128-256 token
@@ -294,11 +348,6 @@ Start-Sleep -Seconds 2
 #                         against a 600 s ACP idle breaker that cannot read a long file write as
 #                         progress -- the exact shape that killed every candidate in the
 #                         2026-08-31 00:39 dispatch. 16,384 would double that to ~23 minutes.
-#
-#                         STILL OPEN (#1477/#1485): why a 4 GB pool fitted on 2026-06-29 WITHOUT
-#                         offloading, at the same model file, driver and reported GPU pool size.
-#                         Not established. The resource envelope was never recorded, which is the
-#                         durable lesson -- a version stamp is not a machine.
 #   --cache_dir <dir>     COMPILED-MODEL on-disk cache (#747). OVMS folds this into the CB LLM node's
 #                         plugin_config JSON as CACHE_DIR. The #740/W7 revert was a PATH-FORMAT bug, not
 #                         a mechanism bug: a Windows BACKSLASH path (C:\Users\...) makes the folded JSON
@@ -306,20 +355,18 @@ Start-Sleep -Seconds 2
 #                         A FORWARD-SLASH path folds into valid JSON (docs example: --cache_dir
 #                         /models/.ov_cache). On GPU the cache is compiled kernels (.cl_cache), reused
 #                         across restarts for the same OVMS version/device/model/shape -> ~30-90s saved
-#                         per swap. Shared dir is safe (files are keyed per model). Live-tested against a
-#                         coder-30b start before merge (#747 non-negotiable).
+#                         per swap. Files are keyed per model, but NOT shared across OVMS versions:
+#                         each server folder gets its own cache folder (below).
 # #1484: the compiled-kernel cache lives on B:, NOT on C: beside the page file and the
 # memory-mapped weights. C: measured 12.9 GB free of 951 GB (1%) with this cache holding
 # 23.05 GiB of it; a cold compile could not complete and OVMS died silently, and the
 # weights are mmap'd from that same starving volume. Overridable so a box without B:
-# still works: BLARAI_OVMS_CACHE_DIR wins, else B: when present, else the old path.
-$ModelCacheDir = if ($env:BLARAI_OVMS_CACHE_DIR) {
-    $env:BLARAI_OVMS_CACHE_DIR -replace '\\','/'
-} elseif (Test-Path 'B:\') {
-    'B:/blarai/ovms-model-cache'
-} else {
-    ((Join-Path $StateDir 'ovms-model-cache') -replace '\\','/')
-}
+# still works: BLARAI_OVMS_CACHE_DIR wins, else B: when present, else the state folder.
+# #1610: the folder is VERSION-SPECIFIC, named after the server folder (Get-OvmsCompileCacheDir):
+# C:\ovms -> B:/blarai/ovms-model-cache (the 2026.3.1 blobs qwen3-14b and vision use);
+# C:\ovms-2026.5.1 -> B:/blarai/ovms-model-cache-2026.5.1. Two builds never share blobs.
+$ModelCacheDir = Get-OvmsCompileCacheDir -OvmsDir $Serve.OvmsDir -OverrideDir $env:BLARAI_OVMS_CACHE_DIR `
+                     -HasBDrive (Test-Path 'B:\') -StateDir $StateDir
 New-Item -ItemType Directory -Force $ModelCacheDir | Out-Null
 
 # --cache_dir and --plugin_config CANNOT BOTH BE PASSED. On the continuous-batching LLM
@@ -328,18 +375,13 @@ New-Item -ItemType Directory -Force $ModelCacheDir | Out-Null
 # stderr -- observed 2026-08-31, twice, and it looks exactly like a model failure. So the
 # cache directory now travels INSIDE the JSON, and --cache_dir is gone.
 #
-# THE BACKSLASHES ARE LOAD-BEARING. Start-Process -ArgumentList does not escape embedded
-# double quotes, so a plain JSON string arrives at OVMS as {OFFLOAD_RATIO:30} -- not valid
-# JSON, same fatal error. \" is what makes the child process receive a real quote. This was
-# established by killing two measurement runs on it; do not "tidy" these away, and if you
-# change this line, START THE SERVER and confirm it reaches AVAILABLE before committing.
-$pluginJson = '{\"CACHE_DIR\":\"' + $ModelCacheDir + '\"'
-if ($offloadRatio) { $pluginJson += ',\"OFFLOAD_RATIO\":\"' + $offloadRatio + '\"' }
-$pluginJson += '}'
-
-$args2 = @('--rest_port','8000','--rest_bind_address','127.0.0.1','--model_path',$path,'--model_name',$name,
-           '--task','text_generation','--target_device','GPU','--cache_size',$cacheSizeGB,
-           '--plugin_config',$pluginJson) + $extra
+# THE BACKSLASHES ARE LOAD-BEARING (New-OvmsPluginJson). Start-Process -ArgumentList does not
+# escape embedded double quotes, so a plain JSON string arrives at OVMS as {CACHE_DIR:...} --
+# not valid JSON, same fatal error. \" is what makes the child process receive a real quote.
+# This was established by killing two measurement runs on it; do not "tidy" these away, and if
+# you change that function, START THE SERVER and confirm it reaches AVAILABLE before committing.
+$pluginJson = New-OvmsPluginJson -CacheDir $ModelCacheDir -OffloadRatio $Serve.OffloadRatio
+$args2 = New-OvmsArgs -ModelPath $path -Name $name -CacheSizeGB $Serve.CacheSizeGB -PluginJson $pluginJson -Extra $extra
 
 # Dated server logs (rotated, keep newest 20) - these ARE the diagnostics when something dies later
 Get-ChildItem $LogDir -Filter 'ovms-*.log' -ErrorAction SilentlyContinue |
@@ -371,11 +413,13 @@ Write-Host "Starting $label ... (~15s on a warm compile cache; up to ~5 min COLD
 #
 # Set on the PARENT so the child inherits it: a machine-wide PATH edit would be a shared-state
 # change nobody asked for, and an env var set only in some other shell would not survive a reboot.
-$ovmsPythonDir = Join-Path (Split-Path $Ovms -Parent) 'python'
-if (Test-Path $ovmsPythonDir) {
-    if (($env:PATH -split ';') -notcontains $ovmsPythonDir) {
-        $env:PATH = "$ovmsPythonDir;$env:PATH"
-    }
+# The SELECTED server's python folder goes FIRST (Get-OvmsPythonPath), so a different server's
+# python folder already on an inherited PATH cannot shadow its DLLs (#1610: two OVMS builds).
+$ovmsPy = Get-OvmsPythonPath -OvmsDir $Serve.OvmsDir -CurrentPath $env:PATH `
+              -PythonDirExists (Test-Path (Join-Path $Serve.OvmsDir 'python'))
+$ovmsPythonDir = $ovmsPy.PythonDir
+if ($ovmsPy.Present) {
+    $env:PATH = $ovmsPy.Path
 } else {
     Write-Host "NOTE: $ovmsPythonDir is absent - this looks like a python_off OVMS build. Tool calling is UNSUPPORTED on that build (OVMS docs) and multi-turn history will be corrupted; reinstall the python_on package. (#1497)" -ForegroundColor Yellow
 }
@@ -389,22 +433,37 @@ function Show-LogTail {
     Write-Host "Full log: $tailFile" -ForegroundColor Yellow
 }
 
-# 480s (not 240): a COLD compile-cache load measured ~289s live (#747 — first compile +
-# writing ~15 GB of .cl_cache); 240 threw on it even though the model loaded fine. A WARM
-# load is ~12s, far under this. The ceiling only matters cold (first install / OVMS upgrade).
-$deadline = (Get-Date).AddSeconds(480)
+# The load poll runs until start-llm's own deadline ($StartLlmBudgetSec from the script's first line,
+# start-llm-lib.ps1). A COLD compile-cache load measured ~289 s on 2026.3.1 (#747: first compile +
+# writing ~15 GB of .cl_cache) and ~117 s on 2026.5.1; a WARM load is ~12-45 s.
+#
+# Every failure after the launch ends in Stop-StartedServer: the sentinel goes (the watchdog must not
+# restart what failed), the server THIS script launched is stopped by its PID and waited for (at most
+# $StartLlmStopReserveSec), and the log tail is shown. A failed start never leaves a server running.
+function Stop-StartedServer {
+    Remove-Item "$StateDir\server-should-run.txt" -ErrorAction SilentlyContinue
+    if ($proc -and -not $proc.HasExited) {
+        Write-Host "Stopping the model server this start launched (PID $($proc.Id))." -ForegroundColor Red
+        try {
+            Stop-Process -Id $proc.Id -Force -ErrorAction Stop
+            if (-not $proc.WaitForExit($StartLlmStopReserveSec * 1000)) { Write-Host "WARNING: model server PID $($proc.Id) did not exit within $StartLlmStopReserveSec s of being stopped." -ForegroundColor Red }
+        } catch {
+            if (-not $proc.HasExited) { Write-Host "WARNING: could not stop model server PID $($proc.Id): $($_.Exception.Message)" -ForegroundColor Red }
+        }
+    }
+    Show-LogTail
+}
 do {
-    Start-Sleep -Seconds 3
+    Start-Sleep -Milliseconds ([int](1000 * [math]::Min(3, (Get-SecondsLeft))))
     try {
-        $resp = Invoke-WebRequest 'http://127.0.0.1:8000/v3/models' -TimeoutSec 3 -UseBasicParsing
-        $ids = @((($resp.Content | ConvertFrom-Json).data) | ForEach-Object { $_.id })
+        $respBody = Invoke-BoundedHttp -Url 'http://127.0.0.1:8000/v3/models' -TimeoutSec ([math]::Min(3, (Get-SecondsLeft)))
+        $ids = @((($respBody | ConvertFrom-Json).data) | ForEach-Object { $_.id })
         if ($ids -contains $name) {
-            Set-Content "$StateDir\server-should-run.txt" $Model   # arm the watchdog for THIS model
-            # READY is NOT announced here. The model is loaded, but the coding agent talks to the
-            # proxy below, so "ready" is not true until that is listening. Printing it first and
-            # then printing "Refusing to report READY" 90 lines later contradicts itself on the
-            # same console. The sentinel IS written here: the watchdog's job is the model, which
-            # really is up, and leaving it disarmed with a live server is its own defect.
+            # READY is NOT announced here, and the watchdog sentinel is NOT armed here. The model is
+            # listed, but the coding agent talks to the proxy below, and a listed model is not yet a
+            # serving one (the answer guard below). The sentinel is written only after every check
+            # has passed, just before READY: armed earlier, a server that dies during the checks
+            # could be restarted by the watchdog while this script is still deciding (#1610).
 
             # --- Tool-call repair proxy (qwen-proxy) ---------------------------------
             # OpenCode points at http://127.0.0.1:8099 (see opencode.json); this proxy
@@ -463,7 +522,12 @@ do {
                             # A path GetFullPath cannot parse is not one we can compare. Keep the raw
                             # string: that fails the exclusion OPEN, and the probe below catches it.
                             try { $proxySrc = [IO.Path]::GetFullPath($proxySrc) } catch { }
-                            if (-not $proxySrc.StartsWith($ovmsPyDir, [StringComparison]::OrdinalIgnoreCase)) {
+                            # Excluded: the selected server's python\ AND every other OVMS install's
+                            # (any folder named ovms* holding a python\ folder, e.g. C:\ovms\python while
+                            # the coder runs from C:\ovms-2026.5.1): each is the same isolated embedded
+                            # interpreter (#1610 review finding 6).
+                            if (-not $proxySrc.StartsWith($ovmsPyDir, [StringComparison]::OrdinalIgnoreCase) -and
+                                $proxySrc -notmatch '(?i)[\\/]ovms[^\\/]*[\\/]python[\\/]') {
                                 $py = $proxySrc; break
                             }
                         }
@@ -473,7 +537,7 @@ do {
                     if (-not (Test-Path $proxyPy)) {
                         $proxyFatal = "the tool-call fixer is not on disk at $proxyPy."
                     } elseif (-not $py) {
-                        $proxyFatal = "no Python outside $ovmsPyDir is on PATH. The OVMS build's embedded interpreter runs in isolated mode (python312._pth) and cannot import the fixer's sibling module, so it is not a usable substitute."
+                        $proxyFatal = "no Python outside the OVMS installs' python folders ($ovmsPyDir and any other ovms*\python\) is on PATH. The OVMS build's embedded interpreter runs in isolated mode (python312._pth) and cannot import the fixer's sibling module, so it is not a usable substitute."
                     } else {
                         $proxyStamp  = Get-Date -Format 'yyyyMMdd-HHmmss'
                         $proxyOutLog = Join-Path $LogDir "qwen-proxy-$proxyStamp.out.log"
@@ -485,6 +549,8 @@ do {
                         # Poll rather than sleep-and-hope: binding a loopback port is near-instant on
                         # the healthy path, so this returns well inside a second when the proxy is fine.
                         $proxyDeadline = (Get-Date).AddSeconds(15)
+                        # Capped by start-llm's own deadline when there is one (#1610).
+                        if ($deadline -and $deadline -lt $proxyDeadline) { $proxyDeadline = $deadline }
                         do {
                             Start-Sleep -Milliseconds 250
                             $proxyUp = Get-NetTCPConnection -LocalPort $ProxyPort -State Listen -ErrorAction SilentlyContinue
@@ -509,9 +575,14 @@ do {
                 # started -- must serve the model the coding agent is about to ask for.
                 if (-not $proxyFatal) {
                     $proxyServed = $null
+                    # A HARD wall-clock bound on the whole answer (#1610, Invoke-BoundedHttp in
+                    # start-llm-lib.ps1): a listener that sends headers and stalls cannot hold the
+                    # start. Capped by start-llm's deadline when there is one.
+                    $probeSec = 15.0
+                    if ($deadline) { $probeLeft = ($deadline - (Get-Date)).TotalSeconds; if ($probeLeft -lt $probeSec) { $probeSec = [math]::Max(0.0, $probeLeft) } }
                     try {
-                        $proxyResp  = Invoke-WebRequest "http://127.0.0.1:$ProxyPort/v3/models" -TimeoutSec 15 -UseBasicParsing
-                        $proxyServed = @((($proxyResp.Content | ConvertFrom-Json).data) | ForEach-Object { $_.id })
+                        $probeBody   = Invoke-BoundedHttp -Url "http://127.0.0.1:$ProxyPort/v3/models" -TimeoutSec $probeSec
+                        $proxyServed = @(((($probeBody | ConvertFrom-Json).data) | ForEach-Object { $_.id }))
                     } catch {
                         $proxyFatal = "something is listening on 127.0.0.1:$ProxyPort but it did not answer a model query: $($_.Exception.Message)"
                     }
@@ -542,11 +613,47 @@ do {
                     # quietly stopped. The list persists, so the offer returns on the next good run.
                     Write-Host "NOTE: a VM stopped earlier by this tool is still down - its restart offer is further down the script and was not reached. It will be offered again on the next successful start." -ForegroundColor Yellow
                 }
+                # Stop the server this start launched (#1610): a failed start leaves nothing running.
+                # Guarded on $proc: this block is also driven standalone by verify-coder-proxy-verified.
+                if ($proc) { Stop-StartedServer }
                 exit 1   # NOT throw - the enclosing READY poll catches terminating errors and retries
             }
             # -------------------------------------------------------------------------
 
+            # --- Answer guard (BlarAI #1610) ---------------------------------------------------
+            # A listed model is not a serving model: on 2026-12-11 the production coder answered
+            # its first request and then never another, while /v3/models kept listing it. So
+            # before READY, TWO tiny chat requests go through the endpoint the coding agent uses
+            # (the proxy) and BOTH must answer with content inside the bounds in start-llm-lib.ps1
+            # ($AnswerGuardFirstTimeoutSec / $AnswerGuardNextTimeoutSec, hard wall-clock limits),
+            # each capped by this script's deadline. If not: Stop-StartedServer (server stopped by
+            # PID, sentinel absent) and the start fails with exit 1.
+            # Same rule as the proxy block: exit, never throw, inside the READY poll's try/catch.
+            if ($Serve.AnswerGuard) {
+                $guardUrl  = "http://127.0.0.1:$ProxyPort/v3/chat/completions"
+                $guardCall = New-AnswerGuardInvoker -Url $guardUrl -Name $name
+                Write-Host "Answer guard: two tiny requests through $guardUrl (bounds $AnswerGuardFirstTimeoutSec s, then $AnswerGuardNextTimeoutSec s)..." -ForegroundColor Cyan
+                $guard = $null
+                try {
+                    $guard = Test-OvmsAnswersTwice -Invoke $guardCall -FirstTimeoutSec $AnswerGuardFirstTimeoutSec `
+                                 -NextTimeoutSec $AnswerGuardNextTimeoutSec -Deadline $deadline
+                } catch {
+                    $guard = [pscustomobject]@{ Ready = $false; Answered = 0; Seconds = @(); Detail = "the guard itself failed: $($_.Exception.Message)" }
+                }
+                if ($guard.Ready) {
+                    Write-Host ("Answer guard passed: 2 of 2 answered ({0} s)." -f ($guard.Seconds -join ' s, ')) -ForegroundColor Green
+                } else {
+                    Write-Host ''
+                    Write-Host "FATAL: $name loaded but does not keep answering - $($guard.Detail) ($($guard.Answered) of 2 answered)." -ForegroundColor Red
+                    Write-Host "Refusing to report READY: a server that answers once and then hangs would idle every coding candidate to its breaker. (#1610)" -ForegroundColor Red
+                    Stop-StartedServer
+                    exit 1   # NOT throw - the enclosing READY poll catches terminating errors and retries
+                }
+            }
+
             # Now it is true: the model answers and the endpoint the coding agent uses is live.
+            # Only now is the watchdog armed for THIS model (#1610: never before the checks pass).
+            Set-Content "$StateDir\server-should-run.txt" $Model
             Write-Host "READY: $name is now loaded. (Watchdog armed: auto-restart if it dies.)" -ForegroundColor Green
             Write-Host "Double-click 'Open Coding Chat' to start coding (it picks this model automatically)." -ForegroundColor Green
 
@@ -572,9 +679,9 @@ do {
         }
     } catch { Write-Host "  loading..." }
     if ($proc.HasExited) {
-        Show-LogTail
+        Stop-StartedServer
         throw "The model server exited (code $($proc.ExitCode)). NOTE: your previous model was already stopped - double-click a model launcher to load one."
     }
 } while ((Get-Date) -lt $deadline)
-Show-LogTail
-throw "The model server did not become ready in 480s. NOTE: your previous model was already stopped - double-click a model launcher to retry."
+Stop-StartedServer
+throw "The model server did not become ready within start-llm's $StartLlmBudgetSec s budget. NOTE: your previous model was already stopped - double-click a model launcher to retry."

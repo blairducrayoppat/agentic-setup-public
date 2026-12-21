@@ -1065,7 +1065,7 @@ if (Test-Path $cancel) { Remove-Item $cancel -Force; Write-Log "cleared stale ca
 # session, a night that died before claiming - and the resurrected gate turns that miss
 # into a LOST night, because an unowned resident AO fails the fast path (Projected =
 # Available + 8.0 ~= 14 GiB, short of $LEAN_GATE_GIB) AND the probe floor (raw Available
-# ~= 6 GiB < 15.0).
+# ~= 6 GiB < $PROBE_FLOOR_GIB).
 # See ao-ownership-lib.ps1's Invoke-AoPreflightReclaim for why this is safe.
 # Scoped to the scheduled night: under -Now a human is at the keyboard and owns the
 # box (the standing -Now posture - verify-battery-probe-admission.ps1 S5).
@@ -1203,8 +1203,8 @@ try {
 #     19.85 GiB, yet the projection gate (20.5 at the time) would wait all night on it (nights 2026-07-08
 #     attempt 1+2 burned SIX stalls at 20.7/20.6 GiB and ~2.5 h of darkness on exactly this
 #     gap). Predicting a threshold never ends the 20-vs-18-vs-17.5 argument; MEASURING does. So
-#     when the projection is still short after leaning but Available >= $PROBE_FLOOR_GIB (15.0,
-#     a sanity floor, NOT a prediction), attempt the REAL 30B load once, OUTSIDE any job (the
+#     when the projection is still short after leaning but Available >= $PROBE_FLOOR_GIB (the
+#     admission floor since #1610; it was a 15.0 sanity floor), attempt the REAL 30B load once, OUTSIDE any job (the
 #     probe stamps no verdict/swap-state/scorecard), bounded by this same 04:00 deadline and an
 #     always-restore abort. Probe exit 0 -> admit the night; 1/2/3 -> rejoin the 30-min retry
 #     loop. Below the floor -> too starved to probe; retry. GiB is BINARY (/1024), matching
@@ -1216,10 +1216,16 @@ function Get-ProjectedSwapHeadroomGiB {
     if ($AoUp) { return @{ Avail = $availGiB; Projected = $availGiB + 8.0 } }
     return @{ Avail = $availGiB; Projected = $availGiB }
 }
-$LEAN_GATE_GIB   = 19.5   # fast-path projection gate: the BlarAI swap gate + 0.5 margin. The gate is
-                          # 19.0 by LA directive (#1313, 2026-08-07) and is NOT measured — read
-                          # [fleet_dispatch].swap_min_free_gb's comment before trusting this number.
-$PROBE_FLOOR_GIB = 15.0   # #784: below this Available, too starved to even probe (sanity, not prediction)
+# Both figures follow the coder's ADMISSION FLOOR, 19 GiB: start-llm.ps1's coder-30b $needGB and
+# BlarAI [fleet_dispatch].swap_min_free_gb (LA directive #1313, kept by the LA on 2026-12-11 under
+# BlarAI #1610 / ADR-052 Part B; 21.5 proposed and declined). The measured need is about 20 GiB over
+# idle, so the floor is below it: the accepted risk. Change them together; test-start-llm.ps1 locks
+# the relation.
+$LEAN_GATE_GIB   = 19.5   # fast-path projection gate: the admission floor + 0.5 margin.
+$PROBE_FLOOR_GIB = 19     # #784 + #1610: the probe makes a REAL 30B load, so it needs at least the admission
+                          # floor. It compares RAW Available before the probe stops the AO, so with the AO
+                          # resident it is conservative (the fast path admits those nights first); it is
+                          # reached in practice only with the AO down and the projection in [19, 19.5).
 # Apps the night MAY force-stop to make room. Every entry must restart clean with no
 # operator data at risk: browsers restore their session, OneDrive re-syncs, chat/media
 # clients are stateless. (LA standing process authority, codified 2026-07-09. BROADENED

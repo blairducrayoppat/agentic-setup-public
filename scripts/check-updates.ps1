@@ -12,9 +12,14 @@ Write-Host "OpenCode  : installed $cur / latest $latest"
 if ($cur -and $latest -and $cur -ne $latest) { Write-Host "            release notes: https://github.com/anomalyco/opencode/releases" -ForegroundColor Yellow }
 
 # OVMS
-$ovmsCur = (& C:\ovms\ovms.exe --version 2>$null | Select-Object -First 1)
+# Two servers are installed (BlarAI #1610): start-llm.ps1 names which model uses which
+# ($CoderOvmsDir / $DefaultOvmsDir at its top). Report each one present.
 try { $rel = Invoke-RestMethod 'https://api.github.com/repos/openvinotoolkit/model_server/releases/latest' -TimeoutSec 10 } catch { $rel = $null }
-Write-Host "OVMS      : installed '$ovmsCur' / latest $($rel.tag_name)"
+foreach ($ovmsExe in @('C:\ovms\ovms.exe', 'C:\ovms-2026.5.1\ovms.exe')) {
+    if (-not (Test-Path $ovmsExe)) { continue }
+    $ovmsCur = (& $ovmsExe --version 2>$null | Select-Object -First 1)
+    Write-Host "OVMS      : $ovmsExe installed '$ovmsCur' / latest $($rel.tag_name)"
+}
 if ($rel) { Write-Host "            release notes: $($rel.html_url)" }
 
 # OpenClaw (if installed)
